@@ -1,0 +1,1016 @@
+#!/usr/bin/env python3
+"""
+mon-gui - GTK 4 visual display manager built on top of `mon`.
+
+Features:
+- Live interactive Cairo canvas with drag-and-drop & magnetic edge snapping
+- EDID monitor names (e.g. Samsung C24F390, Laptop eDP-1-0)
+- Per-monitor controls: Enable/Disable, Primary, Resolution, Refresh Rate,
+  Orientation, Quick Position (Left/Right/Above/Below/Mirror + Alignment)
+- Port-independent Profiles: Apply, Save, Delete
+- One-click Laptop Only, Auto (EDID match), and Refresh
+- 15-second auto-revert safety dialog on Apply
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import math
+import shlex
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, GLib, Gtk
+
+# Load shared core from sibling `mon` script
+_MON_PATH = Path(__file__).resolve().parent / "mon"
+_loader = importlib.machinery.SourceFileLoader("mon_core", str(_MON_PATH))
+_spec = importlib.util.spec_from_loader("mon_core", _loader)
+assert _spec is not None
+mon = importlib.util.module_from_spec(_spec)
+sys.modules["mon_core"] = mon
+_loader.exec_module(mon)
+
+ROTATIONS = ["normal", "left", "right", "inverted"]
+ROTATION_LABELS = [
+    "Horizontal (normal)",
+    "Vertical left (90° CCW)",
+    "Vertical right (90° CW)",
+    "Inverted (180°)",
+]
+SNAP_THRESHOLD_PX = 80  # virtual xrandr pixels
+
+
+@dataclass
+class MonitorState:
+    output: mon.Output
+    enabled: bool
+    primary: bool
+    mode: str  # e.g. "1920x1080"
+    rate: Optional[float]
+    rotation: str
+    x: int
+    y: int
+
+    @property
+    def mode_wh(self) -> tuple[int, int]:
+        try:
+            w, h = self.mode.split("x")
+            return int(w), int(h)
+        except ValueError:
+            pref = self.output.preferred_mode
+            return (pref.width, pref.height) if pref else (1920, 1080)
+
+    @property
+    def eff_wh(self) -> tuple[int, int]:
+        w, h = self.mode_wh
+        return mon.effective_size(w, h, self.rotation)
+
+
+class RevertDialog(Gtk.Window):
+    def __init__(self, parent: Gtk.Window, on_revert, timeout_sec: int = 15):
+        super().__init__(transient_for=parent, modal=True, title="Confirm Display Layout")
+        self.set_default_size(380, 140)
+        self.set_resizable(False)
+        self._on_revert = on_revert
+        self._remaining = timeout_sec
+        self._decided = False
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+
+        self._label = Gtk.Label(
+            label=f"Keep this display configuration?\nReverting automatically in {self._remaining}s..."
+        )
+        self._label.set_justify(Gtk.Justification.CENTER)
+        box.append(self._label)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        btn_box.set_halign(Gtk.Align.CENTER)
+
+        btn_revert = Gtk.Button(label="Revert Now")
+        btn_revert.connect("clicked", lambda *_: self._finish(keep=False))
+
+        btn_keep = Gtk.Button(label="Keep Changes")
+        btn_keep.add_css_class("suggested-action")
+        btn_keep.connect("clicked", lambda *_: self._finish(keep=True))
+
+        btn_box.append(btn_revert)
+        btn_box.append(btn_keep)
+        box.append(btn_box)
+
+        self.set_child(box)
+        self.connect("close-request", self._on_close)
+        self._timer_id = GLib.timeout_add_seconds(1, self._tick)
+
+    def _tick(self) -> bool:
+        if self._decided:
+            return False
+        self._remaining -= 1
+        if self._remaining <= 0:
+            self._finish(keep=False)
+            return False
+        self._label.set_text(
+            f"Keep this display configuration?\nReverting automatically in {self._remaining}s..."
+        )
+        return True
+
+    def _on_close(self, *_args) -> bool:
+        if not self._decided:
+            self._finish(keep=False)
+        return False
+
+    def _finish(self, keep: bool) -> None:
+        if self._decided:
+            return
+        self._decided = True
+        if self._timer_id:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = 0
+        if not keep:
+            self._on_revert()
+        self.close()
+
+
+class MonGuiWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application):
+        super().__init__(application=app, title="mon — Display Manager")
+        self.set_default_size(1020, 680)
+
+        self.all_outputs: list[mon.Output] = []
+        self.states: list[MonitorState] = []
+        self.selected_name: Optional[str] = None
+        self._syncing_ui = False
+
+        # Canvas transform cache
+        self._scale = 0.15
+        self._off_x = 40.0
+        self._off_y = 40.0
+        self._drag_target: Optional[MonitorState] = None
+        self._drag_start_pos: tuple[int, int] = (0, 0)
+
+        self._apply_css()
+        self._build_ui()
+        self.refresh_outputs()
+
+    def _apply_css(self) -> None:
+        css = Gtk.CssProvider()
+        css.load_from_data(
+            b"""
+            .toolbar { padding: 8px 12px; border-bottom: 1px solid alpha(@borders, 0.6); }
+            .sidebar { padding: 12px; border-left: 1px solid alpha(@borders, 0.6); }
+            .footer  { padding: 8px 12px; border-top: 1px solid alpha(@borders, 0.6); }
+            .cmd-preview { font-family: monospace; font-size: 11px; opacity: 0.78; }
+            .section-title { font-weight: bold; font-size: 13px; margin-top: 4px; }
+            .status-msg { font-size: 12px; opacity: 0.85; }
+            """
+        )
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    def _build_ui(self) -> None:
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        # --- Top Toolbar ---
+        tb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tb.add_css_class("toolbar")
+
+        btn_laptop = Gtk.Button(label="Laptop Only")
+        btn_laptop.set_tooltip_text("Enable laptop screen only, turn off all external displays")
+        btn_laptop.connect("clicked", self._on_laptop_only)
+        tb.append(btn_laptop)
+
+        btn_auto = Gtk.Button(label="Auto (EDID)")
+        btn_auto.set_tooltip_text("Auto-match connected monitor to saved profile via EDID")
+        btn_auto.connect("clicked", self._on_auto_edid)
+        tb.append(btn_auto)
+
+        btn_refresh = Gtk.Button(label="Refresh")
+        btn_refresh.set_tooltip_text("Re-scan connected displays via xrandr")
+        btn_refresh.connect("clicked", lambda *_: self.refresh_outputs())
+        tb.append(btn_refresh)
+
+        self.status_lbl = Gtk.Label(label="")
+        self.status_lbl.add_css_class("status-msg")
+        self.status_lbl.set_hexpand(True)
+        self.status_lbl.set_xalign(0.5)
+        tb.append(self.status_lbl)
+
+        btn_apply = Gtk.Button(label="Apply Layout")
+        btn_apply.add_css_class("suggested-action")
+        btn_apply.connect("clicked", self._on_apply_clicked)
+        tb.append(btn_apply)
+
+        root.append(tb)
+
+        # --- Main Area: Canvas (left) + Inspector Sidebar (right) ---
+        main_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        main_box.set_vexpand(True)
+
+        # Canvas
+        canvas_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        canvas_wrap.set_hexpand(True)
+        canvas_wrap.set_vexpand(True)
+
+        self.canvas = Gtk.DrawingArea()
+        self.canvas.set_hexpand(True)
+        self.canvas.set_vexpand(True)
+        self.canvas.set_draw_func(self._on_draw)
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", self._on_canvas_click)
+        self.canvas.add_controller(click)
+
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self._on_drag_begin)
+        drag.connect("drag-update", self._on_drag_update)
+        drag.connect("drag-end", self._on_drag_end)
+        self.canvas.add_controller(drag)
+
+        canvas_wrap.append(self.canvas)
+        main_box.append(canvas_wrap)
+
+        # Sidebar Inspector
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_width(330)
+
+        sb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        sb.add_css_class("sidebar")
+        sb.set_size_request(330, -1)
+
+        lbl_mon = Gtk.Label(label="Connected Displays", xalign=0)
+        lbl_mon.add_css_class("section-title")
+        sb.append(lbl_mon)
+
+        self.monitor_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sb.append(self.monitor_list_box)
+
+        sb.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        self.insp_title = Gtk.Label(label="Select a display", xalign=0)
+        self.insp_title.add_css_class("section-title")
+        sb.append(self.insp_title)
+
+        # Enabled + Primary row
+        row_en = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row_en.append(Gtk.Label(label="Enabled", xalign=0, hexpand=True))
+        self.sw_enabled = Gtk.Switch()
+        self.sw_enabled.connect("notify::active", self._on_enabled_toggled)
+        row_en.append(self.sw_enabled)
+        sb.append(row_en)
+
+        row_prim = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row_prim.append(Gtk.Label(label="Primary Display", xalign=0, hexpand=True))
+        self.sw_primary = Gtk.Switch()
+        self.sw_primary.connect("notify::active", self._on_primary_toggled)
+        row_prim.append(self.sw_primary)
+        sb.append(row_prim)
+
+        # Resolution
+        sb.append(Gtk.Label(label="Resolution", xalign=0))
+        self.dd_mode = Gtk.DropDown()
+        self.dd_mode.connect("notify::selected", self._on_mode_changed)
+        sb.append(self.dd_mode)
+
+        # Refresh Rate
+        sb.append(Gtk.Label(label="Refresh Rate", xalign=0))
+        self.dd_rate = Gtk.DropDown()
+        self.dd_rate.connect("notify::selected", self._on_rate_changed)
+        sb.append(self.dd_rate)
+
+        # Orientation
+        sb.append(Gtk.Label(label="Orientation", xalign=0))
+        self.dd_rot = Gtk.DropDown.new_from_strings(ROTATION_LABELS)
+        self.dd_rot.connect("notify::selected", self._on_rot_changed)
+        sb.append(self.dd_rot)
+
+        # Quick position relative to laptop / reference
+        sb.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        lbl_pos = Gtk.Label(label="Quick Position (relative to laptop)", xalign=0)
+        lbl_pos.add_css_class("section-title")
+        sb.append(lbl_pos)
+
+        pos_grid = Gtk.Grid(row_spacing=6, column_spacing=6)
+        pos_grid.set_column_homogeneous(True)
+        for col, (rel, txt) in enumerate(
+            [("left-of", "← Left"), ("above", "↑ Above"), ("below", "↓ Below"), ("right-of", "Right →")]
+        ):
+            b = Gtk.Button(label=txt)
+            b.connect("clicked", lambda _btn, r=rel: self._quick_place(r))
+            pos_grid.attach(b, col % 2, col // 2, 1, 1)
+        b_mirror = Gtk.Button(label="Mirror (Same As)")
+        b_mirror.connect("clicked", lambda *_: self._quick_place("same-as"))
+        pos_grid.attach(b_mirror, 0, 2, 2, 1)
+        sb.append(pos_grid)
+
+        row_align = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_align.append(Gtk.Label(label="Align:", xalign=0))
+        self.dd_align = Gtk.DropDown.new_from_strings(["Center", "Top / Left", "Bottom / Right"])
+        self.dd_align.set_hexpand(True)
+        row_align.append(self.dd_align)
+        sb.append(row_align)
+
+        scroll.set_child(sb)
+        main_box.append(scroll)
+        root.append(main_box)
+
+        # --- Profiles & Command Preview Footer ---
+        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        footer.add_css_class("footer")
+
+        prof_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        prof_row.append(Gtk.Label(label="Profiles:"))
+
+        self.dd_profiles = Gtk.DropDown()
+        self.dd_profiles.set_size_request(150, -1)
+        prof_row.append(self.dd_profiles)
+
+        btn_load_prof = Gtk.Button(label="Load & Apply")
+        btn_load_prof.connect("clicked", self._on_apply_profile)
+        prof_row.append(btn_load_prof)
+
+        btn_del_prof = Gtk.Button(label="Delete")
+        btn_del_prof.connect("clicked", self._on_delete_profile)
+        prof_row.append(btn_del_prof)
+
+        prof_row.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+
+        self.entry_save_name = Gtk.Entry()
+        self.entry_save_name.set_placeholder_text("Profile name (e.g. dell, samsung)")
+        self.entry_save_name.set_hexpand(True)
+        prof_row.append(self.entry_save_name)
+
+        btn_save_prof = Gtk.Button(label="Save Profile")
+        btn_save_prof.connect("clicked", self._on_save_profile)
+        prof_row.append(btn_save_prof)
+
+        footer.append(prof_row)
+
+        self.cmd_lbl = Gtk.Label(label="", xalign=0)
+        self.cmd_lbl.add_css_class("cmd-preview")
+        self.cmd_lbl.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
+        self.cmd_lbl.set_selectable(True)
+        footer.append(self.cmd_lbl)
+
+        root.append(footer)
+        self.set_child(root)
+
+    # --- State & Refresh ---
+
+    def _set_status(self, msg: str) -> None:
+        self.status_lbl.set_text(msg)
+
+    def refresh_outputs(self) -> None:
+        try:
+            self.all_outputs = mon.get_outputs()
+        except Exception as e:
+            self._set_status(f"xrandr error: {e}")
+            return
+
+        connected = [o for o in self.all_outputs if o.connected]
+        self.states = []
+        for out in connected:
+            cur_mode = next((m for m in out.modes if m.current), None)
+            pref = out.preferred_mode
+            mode_obj = cur_mode or pref
+            mode_name = mode_obj.name if mode_obj else "1920x1080"
+            rate = (cur_mode.current_rate if cur_mode and cur_mode.current_rate else (mode_obj.best_rate if mode_obj else None))
+            self.states.append(
+                MonitorState(
+                    output=out,
+                    enabled=out.active,
+                    primary=out.primary,
+                    mode=mode_name,
+                    rate=rate,
+                    rotation=out.rotation if out.rotation in ROTATIONS else "normal",
+                    x=out.x,
+                    y=out.y,
+                )
+            )
+
+        if self.states:
+            if not self.selected_name or not any(s.output.name == self.selected_name for s in self.states):
+                ext = next((s for s in self.states if not s.output.is_internal), self.states[0])
+                self.selected_name = ext.output.name
+
+        self._rebuild_monitor_buttons()
+        self._refresh_profiles_dropdown()
+        self._sync_inspector()
+        self._update_preview_and_canvas()
+        self._set_status(f"Detected {len(self.states)} connected display(s)")
+
+    def _get_selected(self) -> Optional[MonitorState]:
+        for s in self.states:
+            if s.output.name == self.selected_name:
+                return s
+        return None
+
+    def _rebuild_monitor_buttons(self) -> None:
+        child = self.monitor_list_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.monitor_list_box.remove(child)
+            child = nxt
+
+        for st in self.states:
+            badge = "ON" if st.enabled else "OFF"
+            star = " ★" if st.primary and st.enabled else ""
+            btn = Gtk.ToggleButton(label=f"[{badge}] {st.output.label}{star}")
+            btn.set_active(st.output.name == self.selected_name)
+            btn.connect("toggled", self._on_monitor_btn_toggled, st.output.name)
+            self.monitor_list_box.append(btn)
+
+    def _on_monitor_btn_toggled(self, btn: Gtk.ToggleButton, name: str) -> None:
+        if self._syncing_ui or not btn.get_active():
+            return
+        self.selected_name = name
+        self._rebuild_monitor_buttons()
+        self._sync_inspector()
+        self.canvas.queue_draw()
+
+    def _sync_inspector(self) -> None:
+        self._syncing_ui = True
+        try:
+            st = self._get_selected()
+            if st is None:
+                self.insp_title.set_text("No display selected")
+                return
+
+            self.insp_title.set_text(st.output.label)
+            self.sw_enabled.set_active(st.enabled)
+            self.sw_primary.set_active(st.primary)
+            self.sw_primary.set_sensitive(st.enabled)
+
+            # Populate modes
+            mode_names = []
+            for m in st.output.modes:
+                if m.name not in mode_names:
+                    mode_names.append(m.name)
+            if st.mode not in mode_names:
+                mode_names.insert(0, st.mode)
+            self.dd_mode.set_model(Gtk.StringList.new(mode_names))
+            self.dd_mode.set_selected(mode_names.index(st.mode))
+            self.dd_mode.set_sensitive(st.enabled)
+
+            # Populate rates for selected mode
+            self._populate_rates(st)
+            self.dd_rate.set_sensitive(st.enabled)
+
+            # Rotation
+            rot_idx = ROTATIONS.index(st.rotation) if st.rotation in ROTATIONS else 0
+            self.dd_rot.set_selected(rot_idx)
+            self.dd_rot.set_sensitive(st.enabled)
+        finally:
+            self._syncing_ui = False
+
+    def _populate_rates(self, st: MonitorState) -> None:
+        m = next((m for m in st.output.modes if m.name == st.mode), None)
+        rates = m.rates if m and m.rates else ([st.rate] if st.rate else [60.0])
+        labels = [f"{r:.2f} Hz" for r in rates]
+        self.dd_rate.set_model(Gtk.StringList.new(labels))
+        sel = 0
+        if st.rate is not None:
+            for i, r in enumerate(rates):
+                if abs(r - st.rate) < 0.2:
+                    sel = i
+                    break
+        self.dd_rate.set_selected(sel)
+
+    # --- Inspector Callbacks ---
+
+    def _on_enabled_toggled(self, sw: Gtk.Switch, _pspec) -> None:
+        if self._syncing_ui:
+            return
+        st = self._get_selected()
+        if not st:
+            return
+        st.enabled = sw.get_active()
+        if st.enabled:
+            # Place next to existing enabled monitors if overlapping or first time enabled
+            others = [s for s in self.states if s.enabled and s is not st]
+            if others:
+                max_x = max(s.x + s.eff_wh[0] for s in others)
+                st.x = max_x
+                st.y = 0
+            else:
+                st.x, st.y = 0, 0
+                st.primary = True
+        else:
+            st.primary = False
+            enabled_left = [s for s in self.states if s.enabled]
+            if enabled_left and not any(s.primary for s in enabled_left):
+                enabled_left[0].primary = True
+        self._normalize_positions()
+        self._rebuild_monitor_buttons()
+        self._sync_inspector()
+        self._update_preview_and_canvas()
+
+    def _on_primary_toggled(self, sw: Gtk.Switch, _pspec) -> None:
+        if self._syncing_ui:
+            return
+        st = self._get_selected()
+        if not st or not st.enabled:
+            return
+        if sw.get_active():
+            for s in self.states:
+                s.primary = s is st
+        else:
+            st.primary = False
+        self._rebuild_monitor_buttons()
+        self._update_preview_and_canvas()
+
+    def _on_mode_changed(self, dd: Gtk.DropDown, _pspec) -> None:
+        if self._syncing_ui:
+            return
+        st = self._get_selected()
+        if not st:
+            return
+        item = dd.get_selected_item()
+        if not item:
+            return
+        st.mode = item.get_string()
+        m = next((m for m in st.output.modes if m.name == st.mode), None)
+        st.rate = m.best_rate if m else None
+        self._syncing_ui = True
+        self._populate_rates(st)
+        self._syncing_ui = False
+        self._update_preview_and_canvas()
+
+    def _on_rate_changed(self, dd: Gtk.DropDown, _pspec) -> None:
+        if self._syncing_ui:
+            return
+        st = self._get_selected()
+        if not st:
+            return
+        item = dd.get_selected_item()
+        if not item:
+            return
+        try:
+            st.rate = float(item.get_string().split()[0])
+        except ValueError:
+            pass
+        self._update_preview_and_canvas()
+
+    def _on_rot_changed(self, dd: Gtk.DropDown, _pspec) -> None:
+        if self._syncing_ui:
+            return
+        st = self._get_selected()
+        if not st:
+            return
+        idx = dd.get_selected()
+        if 0 <= idx < len(ROTATIONS):
+            st.rotation = ROTATIONS[idx]
+            self._update_preview_and_canvas()
+
+    def _quick_place(self, relation: str) -> None:
+        st = self._get_selected()
+        if not st:
+            return
+        if not st.enabled:
+            st.enabled = True
+        ref = next((s for s in self.states if s.output.is_internal and s.enabled and s is not st), None)
+        if ref is None:
+            ref = next((s for s in self.states if s.enabled and s is not st), None)
+        if ref is None:
+            st.x, st.y = 0, 0
+            self._rebuild_monitor_buttons()
+            self._sync_inspector()
+            self._update_preview_and_canvas()
+            return
+
+        align_idx = self.dd_align.get_selected()
+        if relation in ("left-of", "right-of"):
+            align = ["center", "top", "bottom"][align_idx]
+        else:
+            align = ["center", "left", "right"][align_idx]
+
+        rw, rh = ref.eff_wh
+        ew, eh = st.eff_wh
+        (rx, ry), (ex, ey) = mon.compute_two_screen_positions(rw, rh, ew, eh, relation, align)
+        ref.x, ref.y = rx, ry
+        st.x, st.y = ex, ey
+        self._normalize_positions()
+        self._rebuild_monitor_buttons()
+        self._sync_inspector()
+        self._update_preview_and_canvas()
+
+    def _normalize_positions(self) -> None:
+        enabled = [s for s in self.states if s.enabled]
+        if not enabled:
+            return
+        min_x = min(s.x for s in enabled)
+        min_y = min(s.y for s in enabled)
+        for s in enabled:
+            s.x -= min_x
+            s.y -= min_y
+
+    # --- Build xrandr command ---
+
+    def _build_xrandr_args(self) -> list[str]:
+        self._normalize_positions()
+        by_name = {s.output.name: s for s in self.states}
+        args: list[str] = []
+        for out in self.all_outputs:
+            args.extend(["--output", out.name])
+            st = by_name.get(out.name)
+            if st and st.enabled:
+                args.extend(["--mode", st.mode])
+                if st.rate:
+                    args.extend(["--rate", f"{st.rate:.2f}"])
+                args.extend(["--pos", f"{st.x}x{st.y}", "--rotate", st.rotation])
+                if st.primary:
+                    args.append("--primary")
+            else:
+                args.append("--off")
+        return args
+
+    def _update_preview_and_canvas(self) -> None:
+        args = self._build_xrandr_args()
+        self.cmd_lbl.set_text("xrandr " + " ".join(shlex.quote(a) for a in args))
+        self.canvas.queue_draw()
+
+    # --- Cairo Canvas Drawing & Dragging ---
+
+    def _compute_canvas_transform(self, width: int, height: int) -> None:
+        enabled = [s for s in self.states if s.enabled]
+        if not enabled:
+            self._scale = 0.12
+            self._off_x = width / 2
+            self._off_y = height / 2
+            return
+
+        min_x = min(s.x for s in enabled)
+        min_y = min(s.y for s in enabled)
+        max_x = max(s.x + s.eff_wh[0] for s in enabled)
+        max_y = max(s.y + s.eff_wh[1] for s in enabled)
+
+        span_w = max(max_x - min_x, 1000)
+        span_h = max(max_y - min_y, 800)
+        pad = 60
+        avail_w = max(width - 2 * pad, 100)
+        avail_h = max(height - 2 * pad, 100)
+
+        self._scale = min(avail_w / span_w, avail_h / span_h, 0.25)
+        draw_w = span_w * self._scale
+        draw_h = span_h * self._scale
+        self._off_x = (width - draw_w) / 2.0 - min_x * self._scale
+        self._off_y = (height - draw_h) / 2.0 - min_y * self._scale
+
+    def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, width: int, height: int) -> None:
+        # Background
+        cr.set_source_rgb(0.11, 0.12, 0.15)
+        cr.paint()
+
+        # Subtle dot grid
+        cr.set_source_rgba(1, 1, 1, 0.06)
+        step = 28
+        for gx in range(0, width, step):
+            for gy in range(0, height, step):
+                cr.arc(gx, gy, 1.0, 0, 2 * math.pi)
+                cr.fill()
+
+        self._compute_canvas_transform(width, height)
+        enabled = [s for s in self.states if s.enabled]
+
+        if not enabled:
+            cr.set_source_rgba(1, 1, 1, 0.6)
+            cr.set_font_size(16)
+            cr.move_to(width / 2 - 140, height / 2)
+            cr.show_text("No displays enabled — toggle one ON")
+            return
+
+        # Draw non-selected first, then selected on top
+        ordered = sorted(enabled, key=lambda s: s.output.name == self.selected_name)
+        for st in ordered:
+            ew, eh = st.eff_wh
+            rx = self._off_x + st.x * self._scale
+            ry = self._off_y + st.y * self._scale
+            rw = ew * self._scale
+            rh = eh * self._scale
+            selected = st.output.name == self.selected_name
+
+            # Rounded rectangle
+            r = 8.0
+            cr.new_sub_path()
+            cr.arc(rx + rw - r, ry + r, r, -math.pi / 2, 0)
+            cr.arc(rx + rw - r, ry + rh - r, r, 0, math.pi / 2)
+            cr.arc(rx + r, ry + rh - r, r, math.pi / 2, math.pi)
+            cr.arc(rx + r, ry + r, r, math.pi, 3 * math.pi / 2)
+            cr.close_path()
+
+            if selected:
+                cr.set_source_rgba(0.20, 0.45, 0.85, 0.36)
+            elif st.output.is_internal:
+                cr.set_source_rgba(0.25, 0.55, 0.45, 0.28)
+            else:
+                cr.set_source_rgba(0.35, 0.38, 0.46, 0.32)
+            cr.fill_preserve()
+
+            if selected:
+                cr.set_source_rgb(0.38, 0.68, 1.0)
+                cr.set_line_width(2.5)
+            else:
+                cr.set_source_rgba(0.85, 0.88, 0.94, 0.55)
+                cr.set_line_width(1.4)
+            cr.stroke()
+
+            # Text labels inside monitor card
+            cr.save()
+            cr.rectangle(rx + 6, ry + 6, max(rw - 12, 1), max(rh - 12, 1))
+            cr.clip()
+
+            cr.set_source_rgb(0.95, 0.96, 0.98)
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(13)
+            title = st.output.label + (" ★" if st.primary else "")
+            ext = cr.text_extents(title)
+            cx = rx + rw / 2
+            cy = ry + rh / 2
+            cr.move_to(cx - ext.width / 2, cy - 10)
+            cr.show_text(title)
+
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            cr.set_font_size(11)
+            cr.set_source_rgba(0.85, 0.88, 0.95, 0.85)
+            rate_str = f" @ {st.rate:.0f}Hz" if st.rate else ""
+            rot_str = f" ({st.rotation})" if st.rotation != "normal" else ""
+            line2 = f"{st.mode}{rate_str}{rot_str}"
+            ext2 = cr.text_extents(line2)
+            cr.move_to(cx - ext2.width / 2, cy + 8)
+            cr.show_text(line2)
+
+            line3 = f"pos: {st.x}x{st.y}"
+            ext3 = cr.text_extents(line3)
+            cr.set_source_rgba(0.70, 0.76, 0.86, 0.78)
+            cr.move_to(cx - ext3.width / 2, cy + 24)
+            cr.show_text(line3)
+
+            cr.restore()
+
+        # Hint at bottom-left
+        cr.set_source_rgba(1, 1, 1, 0.45)
+        cr.set_font_size(11)
+        cr.move_to(12, height - 12)
+        cr.show_text("Drag monitors to reposition (auto-snaps to edges) • Click to edit on the right")
+
+    def _hit_test(self, px: float, py: float) -> Optional[MonitorState]:
+        enabled = [s for s in self.states if s.enabled]
+        for st in reversed(enabled):
+            ew, eh = st.eff_wh
+            rx = self._off_x + st.x * self._scale
+            ry = self._off_y + st.y * self._scale
+            rw = ew * self._scale
+            rh = eh * self._scale
+            if rx <= px <= rx + rw and ry <= py <= ry + rh:
+                return st
+        return None
+
+    def _on_canvas_click(self, _gesture, _n_press: int, x: float, y: float) -> None:
+        hit = self._hit_test(x, y)
+        if hit:
+            self.selected_name = hit.output.name
+            self._rebuild_monitor_buttons()
+            self._sync_inspector()
+            self.canvas.queue_draw()
+
+    def _on_drag_begin(self, _gesture, start_x: float, start_y: float) -> None:
+        hit = self._hit_test(start_x, start_y)
+        self._drag_target = hit
+        if hit:
+            self._drag_start_pos = (hit.x, hit.y)
+            self.selected_name = hit.output.name
+            self._rebuild_monitor_buttons()
+            self._sync_inspector()
+
+    def _on_drag_update(self, _gesture, offset_x: float, offset_y: float) -> None:
+        if not self._drag_target or self._scale <= 0:
+            return
+        st = self._drag_target
+        nx = int(round(self._drag_start_pos[0] + offset_x / self._scale))
+        ny = int(round(self._drag_start_pos[1] + offset_y / self._scale))
+
+        # Magnetic edge & center snapping against other enabled monitors
+        sw, sh = st.eff_wh
+        for other in self.states:
+            if not other.enabled or other is st:
+                continue
+            ow, oh = other.eff_wh
+            # Snap X edges
+            x_targets = [
+                other.x + ow,        # right of other
+                other.x - sw,        # left of other
+                other.x,             # left-aligned
+                other.x + ow - sw,   # right-aligned
+                other.x + (ow - sw) // 2,  # horizontally centered
+            ]
+            for tx in x_targets:
+                if abs(nx - tx) < SNAP_THRESHOLD_PX:
+                    nx = tx
+                    break
+            # Snap Y edges
+            y_targets = [
+                other.y + oh,        # below other
+                other.y - sh,        # above other
+                other.y,             # top-aligned
+                other.y + oh - sh,   # bottom-aligned
+                other.y + (oh - sh) // 2,  # vertically centered
+            ]
+            for ty in y_targets:
+                if abs(ny - ty) < SNAP_THRESHOLD_PX:
+                    ny = ty
+                    break
+
+        st.x, st.y = nx, ny
+        self.canvas.queue_draw()
+
+    def _on_drag_end(self, _gesture, _ox: float, _oy: float) -> None:
+        if self._drag_target:
+            self._drag_target = None
+            self._normalize_positions()
+            self._update_preview_and_canvas()
+
+    # --- Actions: Apply, Laptop, Auto, Profiles ---
+
+    def _apply_with_confirm(self, xr_args: list[str], label: str = "layout") -> None:
+        prev_cmd = mon.snapshot_xrandr_cmd(self.all_outputs)
+        ok = mon.apply_xrandr(xr_args)
+        if not ok:
+            self._set_status(f"Failed to apply {label} (check terminal output)")
+            return
+        self._set_status(f"Applied {label} — confirm within 15s")
+
+        def do_revert() -> None:
+            mon.apply_xrandr(prev_cmd if prev_cmd else mon.build_laptop_only_args(self.all_outputs))
+            self.refresh_outputs()
+            self._set_status("Reverted to previous layout")
+
+        dlg = RevertDialog(self, on_revert=do_revert, timeout_sec=15)
+        dlg.connect("destroy", lambda *_: self.refresh_outputs())
+        dlg.present()
+
+    def _on_apply_clicked(self, _btn: Gtk.Button) -> None:
+        if not any(s.enabled for s in self.states):
+            self._set_status("Enable at least one display before applying!")
+            return
+        self._apply_with_confirm(self._build_xrandr_args(), "custom layout")
+
+    def _on_laptop_only(self, _btn: Gtk.Button) -> None:
+        xr_args = mon.build_laptop_only_args(self.all_outputs)
+        if mon.apply_xrandr(xr_args):
+            self.refresh_outputs()
+            self._set_status("Applied laptop-only layout")
+
+    def _on_auto_edid(self, _btn: Gtk.Button) -> None:
+        externals = [o for o in self.all_outputs if o.connected and not o.is_internal]
+        if not externals:
+            self._on_laptop_only(_btn)
+            return
+        profiles = mon.load_profiles()
+        for name, prof in profiles.items():
+            ext_cfgs = prof.get("externals", [])
+            if not ext_cfgs or not ext_cfgs[0].get("match"):
+                continue
+            m = ext_cfgs[0]["match"]
+            mv = (m.get("vendor") or "").lower()
+            mm = (m.get("model") or "").lower()
+            for ext in externals:
+                v_ok = not mv or mv in ext.vendor_name.lower() or mv == ext.vendor_code.lower()
+                m_ok = not mm or mm in ext.model_name.lower()
+                if (mv or mm) and v_ok and m_ok:
+                    xr_args = mon.build_profile_args(self.all_outputs, prof)
+                    self._apply_with_confirm(xr_args, f"profile '{name}'")
+                    return
+        self._set_status("No saved profile matched the connected monitor's EDID")
+
+    def _refresh_profiles_dropdown(self) -> None:
+        profiles = mon.load_profiles()
+        names = sorted(profiles.keys())
+        self.dd_profiles.set_model(Gtk.StringList.new(names if names else ["(none)"]))
+
+    def _on_apply_profile(self, _btn: Gtk.Button) -> None:
+        item = self.dd_profiles.get_selected_item()
+        if not item:
+            return
+        name = item.get_string()
+        profiles = mon.load_profiles()
+        if name not in profiles:
+            return
+        xr_args = mon.build_profile_args(self.all_outputs, profiles[name])
+        self._apply_with_confirm(xr_args, f"profile '{name}'")
+
+    def _on_delete_profile(self, _btn: Gtk.Button) -> None:
+        item = self.dd_profiles.get_selected_item()
+        if not item:
+            return
+        name = item.get_string()
+        profiles = mon.load_profiles()
+        if name in profiles:
+            del profiles[name]
+            mon.save_profiles(profiles)
+            self._refresh_profiles_dropdown()
+            self._set_status(f"Deleted profile '{name}'")
+
+    def _on_save_profile(self, _btn: Gtk.Button) -> None:
+        name = self.entry_save_name.get_text().strip().lower()
+        if not name:
+            self._set_status("Enter a profile name first")
+            return
+        self._normalize_positions()
+        internal = next((s for s in self.states if s.output.is_internal), None)
+        laptop_cfg = {
+            "enabled": bool(internal and internal.enabled),
+            "mode": internal.mode if internal else "auto",
+            "rotation": internal.rotation if internal else "normal",
+            "primary": bool(internal and internal.primary),
+        }
+        ext_cfgs = []
+        for s in self.states:
+            if s.output.is_internal or not s.enabled:
+                continue
+            # Infer relation relative to laptop if laptop is enabled
+            relation = "right-of"
+            align = "center"
+            if internal and internal.enabled:
+                iw, ih = internal.eff_wh
+                ew, eh = s.eff_wh
+                if s.x >= internal.x + iw - 20:
+                    relation = "right-of"
+                elif s.x + ew <= internal.x + 20:
+                    relation = "left-of"
+                elif s.y + eh <= internal.y + 20:
+                    relation = "above"
+                elif s.y >= internal.y + ih - 20:
+                    relation = "below"
+                elif s.x == internal.x and s.y == internal.y:
+                    relation = "same-as"
+                if relation in ("right-of", "left-of"):
+                    if abs(s.y - internal.y) < 30:
+                        align = "top"
+                    elif abs((s.y + eh) - (internal.y + ih)) < 30:
+                        align = "bottom"
+                    else:
+                        align = "center"
+                elif relation in ("above", "below"):
+                    if abs(s.x - internal.x) < 30:
+                        align = "left"
+                    elif abs((s.x + ew) - (internal.x + iw)) < 30:
+                        align = "right"
+                    else:
+                        align = "center"
+            ecfg: dict = {
+                "mode": s.mode,
+                "rotation": s.rotation,
+                "relation": relation,
+                "align": align,
+                "primary": s.primary,
+            }
+            if s.output.vendor_name or s.output.model_name:
+                ecfg["match"] = {
+                    "vendor": s.output.vendor_name or s.output.vendor_code,
+                    "model": s.output.model_name,
+                }
+            ext_cfgs.append(ecfg)
+
+        profiles = mon.load_profiles()
+        profiles[name] = {
+            "description": f"Saved from mon-gui",
+            "laptop": laptop_cfg,
+            "externals": ext_cfgs,
+        }
+        mon.save_profiles(profiles)
+        self.entry_save_name.set_text("")
+        self._refresh_profiles_dropdown()
+        self._set_status(f"Saved port-independent profile '{name}' (run `mon {name}`)")
+
+
+class MonGuiApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.local.mon_gui")
+
+    def do_activate(self):
+        win = self.props.active_window
+        if not win:
+            win = MonGuiWindow(self)
+        win.present()
+
+
+def main() -> int:
+    app = MonGuiApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mon Display Manager
+Comment=Port-independent visual display manager for X11/i3
+Exec=/home/giovanni/.local/bin/mon-gui
+Icon=preferences-desktop-display
+Terminal=false
+Categories=Settings;HardwareSettings;

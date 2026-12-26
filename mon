@@ -1,0 +1,943 @@
+#!/usr/bin/env python3
+"""
+mon - Port-independent interactive display manager for X11/i3 (xrandr wrapper).
+
+Solves arandr's fragility on multi-GPU laptops and changing ports by:
+- Dynamically detecting internal (laptop) and external displays via xrandr + EDID
+- Supporting a reliable laptop-only default (`mon laptop`)
+- Providing an interactive, incremental CLI wizard (`mon` / `mon setup`) with
+  15-second auto-revert safety so a bad layout can never leave you with a black screen
+- Saving and applying port-independent profiles (`mon save`, `mon apply`, `mon dell`, etc.)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import select
+import shlex
+import subprocess
+import sys
+import termios
+import time
+import tty
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+CONFIG_DIR = Path.home() / ".config" / "mon"
+PROFILES_FILE = CONFIG_DIR / "profiles.json"
+
+PNP_VENDORS = {
+    "SAM": "Samsung",
+    "DEL": "Dell",
+    "GSM": "LG",
+    "ACI": "ASUS",
+    "AUS": "ASUS",
+    "ACR": "Acer",
+    "BNQ": "BenQ",
+    "HWP": "HP",
+    "LEN": "Lenovo",
+    "PHL": "Philips",
+    "AOC": "AOC",
+    "MSI": "MSI",
+    "VSC": "ViewSonic",
+    "GBT": "Gigabyte",
+    "SNY": "Sony",
+    "ENC": "EIZO",
+    "NEC": "NEC",
+    "CMN": "Innolux (Internal)",
+    "BOE": "BOE (Internal)",
+    "AUO": "AUO (Internal)",
+    "LGD": "LG Display (Internal)",
+    "SDC": "Samsung Display (Internal)",
+    "SHP": "Sharp (Internal)",
+}
+
+
+@dataclass
+class Mode:
+    width: int
+    height: int
+    rates: list[float] = field(default_factory=list)
+    preferred: bool = False
+    current: bool = False
+    current_rate: Optional[float] = None
+
+    @property
+    def name(self) -> str:
+        return f"{self.width}x{self.height}"
+
+    @property
+    def best_rate(self) -> Optional[float]:
+        return self.rates[0] if self.rates else None
+
+
+@dataclass
+class Output:
+    name: str
+    connected: bool
+    primary: bool = False
+    active: bool = False
+    x: int = 0
+    y: int = 0
+    width: int = 0
+    height: int = 0
+    rotation: str = "normal"
+    modes: list[Mode] = field(default_factory=list)
+    edid_hex: str = ""
+    vendor_code: str = ""
+    vendor_name: str = ""
+    model_name: str = ""
+    serial: str = ""
+
+    @property
+    def is_internal(self) -> bool:
+        low = self.name.lower()
+        return low.startswith("edp") or low.startswith("lvds") or low.startswith("dsi")
+
+    @property
+    def preferred_mode(self) -> Optional[Mode]:
+        for m in self.modes:
+            if m.preferred:
+                return m
+        return self.modes[0] if self.modes else None
+
+    @property
+    def label(self) -> str:
+        if self.is_internal:
+            return f"Laptop ({self.name})"
+        parts = []
+        if self.vendor_name:
+            parts.append(self.vendor_name)
+        elif self.vendor_code:
+            parts.append(self.vendor_code)
+        if self.model_name:
+            parts.append(self.model_name)
+        if parts:
+            return f"{' '.join(parts)} ({self.name})"
+        return f"External ({self.name})"
+
+
+def decode_edid(edid_hex: str) -> tuple[str, str, str, str]:
+    """Return (vendor_code, vendor_name, model_name, serial) from hex EDID."""
+    try:
+        raw = bytes.fromhex(edid_hex)
+    except ValueError:
+        return "", "", "", ""
+    if len(raw) < 128 or raw[:8] != b"\x00\xff\xff\xff\xff\xff\xff\x00":
+        return "", "", "", ""
+
+    b8, b9 = raw[8], raw[9]
+    c1 = ((b8 >> 2) & 0x1F) + 64
+    c2 = (((b8 & 0x03) << 3) | (b9 >> 5)) + 64
+    c3 = (b9 & 0x1F) + 64
+    vendor_code = "".join(chr(c) for c in (c1, c2, c3) if 65 <= c <= 90)
+    vendor_name = PNP_VENDORS.get(vendor_code, vendor_code)
+
+    model_name = ""
+    serial = ""
+    for offset in (54, 72, 90, 108):
+        block = raw[offset : offset + 18]
+        if block[:3] == b"\x00\x00\x00":
+            dtype = block[3]
+            text = block[5:18].decode("ascii", errors="ignore").strip().rstrip("\x00\n\r ")
+            if dtype == 0xFC and text:
+                model_name = text
+            elif dtype == 0xFF and text:
+                serial = text
+
+    return vendor_code, vendor_name, model_name, serial
+
+
+def run_xrandr(args: list[str], capture: bool = False) -> subprocess.CompletedProcess:
+    cmd = ["xrandr", *args]
+    return subprocess.run(
+        cmd,
+        capture_output=capture,
+        text=True,
+        check=False,
+    )
+
+
+def get_outputs() -> list[Output]:
+    """Parse `xrandr --props` into structured Output objects."""
+    res = run_xrandr(["--props"], capture=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"xrandr failed: {res.stderr.strip()}")
+
+    outputs: list[Output] = []
+    cur: Optional[Output] = None
+    reading_edid = False
+
+    header_re = re.compile(
+        r"^(\S+)\s+(connected|disconnected)\s*(primary)?\s*"
+        r"(?:(\d+)x(\d+)\+(\d+)\+(\d+)\s*)?"
+        r"(?:\(([^)]*)\)|(\w+)\s*\()"
+    )
+    mode_re = re.compile(r"^\s{2,}(\d+)x(\d+)\s+(.+)$")
+
+    for line in res.stdout.splitlines():
+        if not line.startswith((" ", "\t")):
+            reading_edid = False
+            m = header_re.match(line)
+            if m:
+                name = m.group(1)
+                connected = m.group(2) == "connected"
+                primary = bool(m.group(3))
+                active = m.group(4) is not None
+                width = int(m.group(4)) if active else 0
+                height = int(m.group(5)) if active else 0
+                x = int(m.group(6)) if active else 0
+                y = int(m.group(7)) if active else 0
+                rot = m.group(9) if m.group(9) in ("normal", "left", "right", "inverted") else "normal"
+                cur = Output(
+                    name=name,
+                    connected=connected,
+                    primary=primary,
+                    active=active,
+                    x=x,
+                    y=y,
+                    width=width,
+                    height=height,
+                    rotation=rot,
+                )
+                outputs.append(cur)
+            else:
+                cur = None
+            continue
+
+        if cur is None:
+            continue
+
+        stripped = line.strip()
+        if reading_edid:
+            if re.fullmatch(r"[0-9a-fA-F]+", stripped):
+                cur.edid_hex += stripped
+                continue
+            else:
+                reading_edid = False
+
+        if stripped.startswith("EDID:"):
+            reading_edid = True
+            continue
+
+        mm = mode_re.match(line)
+        if mm:
+            w, h = int(mm.group(1)), int(mm.group(2))
+            rest = mm.group(3)
+            rates: list[float] = []
+            preferred = False
+            current = False
+            current_rate: Optional[float] = None
+            for tok in rest.split():
+                if tok in ("+", "*"):
+                    if tok == "+":
+                        preferred = True
+                    if tok == "*":
+                        current = True
+                    continue
+                is_cur = "*" in tok
+                is_pref = "+" in tok
+                clean = tok.replace("*", "").replace("+", "")
+                try:
+                    rate = float(clean)
+                except ValueError:
+                    continue
+                rates.append(rate)
+                if is_pref:
+                    preferred = True
+                if is_cur:
+                    current = True
+                    current_rate = rate
+            cur.modes.append(
+                Mode(
+                    width=w,
+                    height=h,
+                    rates=rates,
+                    preferred=preferred,
+                    current=current,
+                    current_rate=current_rate,
+                )
+            )
+
+    for out in outputs:
+        if out.edid_hex:
+            vc, vn, mn, ser = decode_edid(out.edid_hex)
+            out.vendor_code = vc
+            out.vendor_name = vn
+            out.model_name = mn
+            out.serial = ser
+
+    return outputs
+
+
+def snapshot_xrandr_cmd(outputs: list[Output]) -> list[str]:
+    """Capture current active layout as xrandr args so we can revert on failure."""
+    args: list[str] = []
+    for out in outputs:
+        args.extend(["--output", out.name])
+        if out.active and out.connected:
+            # Determine actual mode (unrotated)
+            cur_mode = next((m for m in out.modes if m.current), None)
+            if cur_mode:
+                args.extend(["--mode", cur_mode.name])
+                if cur_mode.current_rate:
+                    args.extend(["--rate", f"{cur_mode.current_rate:.2f}"])
+            else:
+                args.append("--auto")
+            args.extend(["--pos", f"{out.x}x{out.y}", "--rotate", out.rotation])
+            if out.primary:
+                args.append("--primary")
+        else:
+            args.append("--off")
+    return args
+
+
+def effective_size(width: int, height: int, rotation: str) -> tuple[int, int]:
+    if rotation in ("left", "right"):
+        return height, width
+    return width, height
+
+
+def resolve_mode(out: Output, requested_mode: str, requested_rate: Optional[float] = None) -> tuple[int, int, Optional[float]]:
+    """Resolve 'auto' or 'WxH' against the output's available modes."""
+    if requested_mode and requested_mode != "auto":
+        for m in out.modes:
+            if m.name == requested_mode:
+                rate = requested_rate if (requested_rate and any(abs(r - requested_rate) < 0.5 for r in m.rates)) else m.best_rate
+                return m.width, m.height, rate
+    pref = out.preferred_mode
+    if pref:
+        rate = requested_rate if (requested_rate and any(abs(r - requested_rate) < 0.5 for r in pref.rates)) else pref.best_rate
+        return pref.width, pref.height, rate
+    return 1920, 1080, None
+
+
+def compute_two_screen_positions(
+    base_w: int,
+    base_h: int,
+    ext_w: int,
+    ext_h: int,
+    relation: str,
+    align: str,
+    custom_pos: Optional[tuple[int, int]] = None,
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Compute normalized (x, y) for (base, ext) so both are >= 0."""
+    bx, by = 0, 0
+    if custom_pos is not None:
+        ex, ey = custom_pos
+    elif relation == "right-of":
+        ex = base_w
+        if align == "center":
+            ey = (base_h - ext_h) // 2
+        elif align == "bottom":
+            ey = base_h - ext_h
+        else:
+            ey = 0
+    elif relation == "left-of":
+        ex = -ext_w
+        if align == "center":
+            ey = (base_h - ext_h) // 2
+        elif align == "bottom":
+            ey = base_h - ext_h
+        else:
+            ey = 0
+    elif relation == "above":
+        ey = -ext_h
+        if align == "center":
+            ex = (base_w - ext_w) // 2
+        elif align == "right":
+            ex = base_w - ext_w
+        else:
+            ex = 0
+    elif relation == "below":
+        ey = base_h
+        if align == "center":
+            ex = (base_w - ext_w) // 2
+        elif align == "right":
+            ex = base_w - ext_w
+        else:
+            ex = 0
+    elif relation == "same-as":
+        ex, ey = 0, 0
+    else:
+        ex, ey = base_w, 0
+
+    min_x = min(bx, ex)
+    min_y = min(by, ey)
+    return (bx - min_x, by - min_y), (ex - min_x, ey - min_y)
+
+
+def build_laptop_only_args(outputs: list[Output]) -> list[str]:
+    internal = next((o for o in outputs if o.is_internal and o.connected), None)
+    if internal is None:
+        internal = next((o for o in outputs if o.connected), None)
+    if internal is None:
+        raise RuntimeError("No connected displays found.")
+
+    w, h, rate = resolve_mode(internal, "auto")
+    args: list[str] = []
+    for out in outputs:
+        args.extend(["--output", out.name])
+        if out.name == internal.name:
+            args.extend(["--primary", "--mode", f"{w}x{h}"])
+            if rate:
+                args.extend(["--rate", f"{rate:.2f}"])
+            args.extend(["--pos", "0x0", "--rotate", "normal"])
+        else:
+            args.append("--off")
+    return args
+
+
+def load_profiles() -> dict:
+    if not PROFILES_FILE.exists():
+        return {}
+    try:
+        return json.loads(PROFILES_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_profiles(profiles: dict) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    PROFILES_FILE.write_text(json.dumps(profiles, indent=2) + "\n", encoding="utf-8")
+
+
+def apply_xrandr(args: list[str], dry_run: bool = False) -> bool:
+    cmd_str = "xrandr " + " ".join(shlex.quote(a) for a in args)
+    print(f"→ {cmd_str}")
+    if dry_run:
+        return True
+    res = run_xrandr(args, capture=True)
+    if res.returncode != 0:
+        print(f"Error applying xrandr: {res.stderr.strip()}", file=sys.stderr)
+        return False
+    return True
+
+
+def confirm_with_timeout(timeout_sec: int = 15) -> bool:
+    """Wait up to timeout_sec for user to confirm keeping the display layout."""
+    if not sys.stdin.isatty():
+        return True
+    print(f"\nKeep this display layout? Press [y] to keep, [n] to revert (auto-reverting in {timeout_sec}s): ", end="", flush=True)
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print("\nTimed out — reverting layout.")
+                return False
+            rlist, _, _ = select.select([sys.stdin], [], [], min(0.5, remaining))
+            if rlist:
+                ch = sys.stdin.read(1).lower()
+                print(ch)
+                if ch == "y":
+                    return True
+                if ch in ("n", "\x1b", "\x03"):
+                    return False
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
+
+def pick_external_for_profile(externals: list[Output], match: Optional[dict]) -> Optional[Output]:
+    if not externals:
+        return None
+    if match:
+        m_vendor = (match.get("vendor") or "").lower()
+        m_model = (match.get("model") or "").lower()
+        for ext in externals:
+            v_ok = not m_vendor or m_vendor in ext.vendor_name.lower() or m_vendor == ext.vendor_code.lower()
+            mod_ok = not m_model or m_model in ext.model_name.lower()
+            if v_ok and mod_ok:
+                return ext
+    # Fallback: first connected external display (port-independent!)
+    return externals[0]
+
+
+def build_profile_args(outputs: list[Output], profile: dict) -> list[str]:
+    internal = next((o for o in outputs if o.is_internal and o.connected), None)
+    externals = [o for o in outputs if o.connected and not o.is_internal]
+
+    laptop_cfg = profile.get("laptop", {"enabled": True, "mode": "auto", "rotation": "normal", "primary": True})
+    ext_cfgs = profile.get("externals", [])
+
+    if not ext_cfgs:
+        return build_laptop_only_args(outputs)
+
+    # Plan each enabled display's mode, rotation, and position
+    planned: dict[str, dict] = {}
+    used_ports: set[str] = set()
+
+    laptop_enabled = bool(laptop_cfg.get("enabled", True)) and internal is not None
+    base_eff = (0, 0)
+
+    if laptop_enabled and internal is not None:
+        lw, lh, lrate = resolve_mode(internal, laptop_cfg.get("mode", "auto"), laptop_cfg.get("rate"))
+        lrot = laptop_cfg.get("rotation", "normal")
+        base_eff = effective_size(lw, lh, lrot)
+        planned[internal.name] = {
+            "w": lw,
+            "h": lh,
+            "rate": lrate,
+            "rotation": lrot,
+            "primary": bool(laptop_cfg.get("primary", True)),
+            "x": 0,
+            "y": 0,
+        }
+        used_ports.add(internal.name)
+
+    remaining_externals = [e for e in externals if e.name not in used_ports]
+    if not remaining_externals:
+        print("No external display connected; falling back to laptop screen only.")
+        return build_laptop_only_args(outputs)
+
+    # Track bounding box of placed monitors for chaining multiple externals
+    for idx, ecfg in enumerate(ext_cfgs):
+        if not remaining_externals:
+            break
+        ext = pick_external_for_profile(remaining_externals, ecfg.get("match"))
+        if ext is None:
+            break
+        remaining_externals.remove(ext)
+        used_ports.add(ext.name)
+
+        ew, eh, erate = resolve_mode(ext, ecfg.get("mode", "auto"), ecfg.get("rate"))
+        erot = ecfg.get("rotation", "normal")
+        ext_eff = effective_size(ew, eh, erot)
+        relation = ecfg.get("relation", "right-of")
+        align = ecfg.get("align", "center")
+
+        if idx == 0 and laptop_enabled and internal is not None:
+            (bx, by), (ex, ey) = compute_two_screen_positions(
+                base_eff[0], base_eff[1], ext_eff[0], ext_eff[1], relation, align
+            )
+            planned[internal.name]["x"] = bx
+            planned[internal.name]["y"] = by
+            planned[ext.name] = {
+                "w": ew,
+                "h": eh,
+                "rate": erate,
+                "rotation": erot,
+                "primary": bool(ecfg.get("primary", False)),
+                "x": ex,
+                "y": ey,
+            }
+        elif not planned:
+            planned[ext.name] = {
+                "w": ew,
+                "h": eh,
+                "rate": erate,
+                "rotation": erot,
+                "primary": bool(ecfg.get("primary", True)),
+                "x": 0,
+                "y": 0,
+            }
+        else:
+            # Place relative to the rightmost / bounding box of already placed outputs
+            max_x = max(p["x"] + effective_size(p["w"], p["h"], p["rotation"])[0] for p in planned.values())
+            min_x = min(p["x"] for p in planned.values())
+            max_y = max(p["y"] + effective_size(p["w"], p["h"], p["rotation"])[1] for p in planned.values())
+            min_y = min(p["y"] for p in planned.values())
+            if relation == "left-of":
+                ex, ey = min_x - ext_eff[0], min_y
+            elif relation == "above":
+                ex, ey = min_x, min_y - ext_eff[1]
+            elif relation == "below":
+                ex, ey = min_x, max_y
+            elif relation == "same-as":
+                ex, ey = min_x, min_y
+            else:
+                ex, ey = max_x, min_y
+            planned[ext.name] = {
+                "w": ew,
+                "h": eh,
+                "rate": erate,
+                "rotation": erot,
+                "primary": bool(ecfg.get("primary", False)),
+                "x": ex,
+                "y": ey,
+            }
+
+    # Normalize coordinates so min_x == 0 and min_y == 0
+    if planned:
+        min_x = min(p["x"] for p in planned.values())
+        min_y = min(p["y"] for p in planned.values())
+        for p in planned.values():
+            p["x"] -= min_x
+            p["y"] -= min_y
+
+    args: list[str] = []
+    for out in outputs:
+        args.extend(["--output", out.name])
+        if out.name in planned:
+            p = planned[out.name]
+            args.extend(["--mode", f"{p['w']}x{p['h']}"])
+            if p["rate"]:
+                args.extend(["--rate", f"{p['rate']:.2f}"])
+            args.extend(["--pos", f"{p['x']}x{p['y']}", "--rotate", p["rotation"]])
+            if p["primary"]:
+                args.append("--primary")
+        else:
+            args.append("--off")
+    return args
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    outputs = get_outputs()
+    print("Connected displays:")
+    for out in outputs:
+        if not out.connected:
+            continue
+        role = "INTERNAL" if out.is_internal else "EXTERNAL"
+        prim = " [PRIMARY]" if out.primary else ""
+        if out.active:
+            state = f"ACTIVE {out.width}x{out.height}+{out.x}+{out.y} rot={out.rotation}"
+        else:
+            state = "OFF"
+        pref = out.preferred_mode.name if out.preferred_mode else "?"
+        print(f"  - {out.label:<34} {role:<8} {state:<36} (pref: {pref}){prim}")
+
+    disconnected = [o.name for o in outputs if not o.connected]
+    if disconnected:
+        print(f"\nDisconnected ports: {', '.join(disconnected)}")
+    return 0
+
+
+def cmd_laptop(args: argparse.Namespace) -> int:
+    outputs = get_outputs()
+    xr_args = build_laptop_only_args(outputs)
+    ok = apply_xrandr(xr_args, dry_run=args.dry_run)
+    return 0 if ok else 1
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    profiles = load_profiles()
+    name = args.profile
+    if name not in profiles:
+        print(f"Profile '{name}' not found. Available: {', '.join(sorted(profiles)) or '(none)'}", file=sys.stderr)
+        return 1
+    outputs = get_outputs()
+    xr_args = build_profile_args(outputs, profiles[name])
+    ok = apply_xrandr(xr_args, dry_run=args.dry_run)
+    return 0 if ok else 1
+
+
+def cmd_auto(args: argparse.Namespace) -> int:
+    outputs = get_outputs()
+    externals = [o for o in outputs if o.connected and not o.is_internal]
+    if not externals:
+        print("No external display detected → applying laptop-only layout.")
+        return cmd_laptop(args)
+
+    profiles = load_profiles()
+    for name, prof in profiles.items():
+        ext_cfgs = prof.get("externals", [])
+        if not ext_cfgs:
+            continue
+        match = ext_cfgs[0].get("match")
+        if not match:
+            continue
+        m_vendor = (match.get("vendor") or "").lower()
+        m_model = (match.get("model") or "").lower()
+        for ext in externals:
+            v_ok = not m_vendor or m_vendor in ext.vendor_name.lower() or m_vendor == ext.vendor_code.lower()
+            mod_ok = not m_model or m_model in ext.model_name.lower()
+            if (m_vendor or m_model) and v_ok and mod_ok:
+                print(f"Matched {ext.label} → profile '{name}'")
+                xr_args = build_profile_args(outputs, prof)
+                return 0 if apply_xrandr(xr_args, dry_run=args.dry_run) else 1
+
+    print("No saved profile matched the connected external display(s).")
+    print("Run `mon` to configure interactively, or `mon laptop` for laptop-only.")
+    return 1
+
+
+def cmd_profiles(_args: argparse.Namespace) -> int:
+    profiles = load_profiles()
+    if not profiles:
+        print("No saved profiles yet. Run `mon` to create one interactively.")
+        return 0
+    print(f"Saved profiles ({PROFILES_FILE}):")
+    for name, prof in sorted(profiles.items()):
+        desc = prof.get("description", "")
+        exts = prof.get("externals", [])
+        if not exts:
+            summary = "laptop only"
+        else:
+            parts = []
+            for e in exts:
+                parts.append(f"{e.get('rotation', 'normal')} {e.get('relation', 'right-of')} (mode={e.get('mode', 'auto')}, align={e.get('align', 'center')})")
+            summary = "; ".join(parts)
+        extra = f" — {desc}" if desc else ""
+        print(f"  - {name:<14} {summary}{extra}")
+    return 0
+
+
+def cmd_delete(args: argparse.Namespace) -> int:
+    profiles = load_profiles()
+    if args.profile not in profiles:
+        print(f"Profile '{args.profile}' does not exist.", file=sys.stderr)
+        return 1
+    del profiles[args.profile]
+    save_profiles(profiles)
+    print(f"Deleted profile '{args.profile}'.")
+    return 0
+
+
+def ask_choice(prompt: str, options: list[tuple[str, str]], default: int = 0) -> str:
+    """Interactive numbered choice prompt. options = [(value, label), ...]."""
+    print(f"\n{prompt}")
+    for i, (_, label) in enumerate(options, 1):
+        marker = " (default)" if (i - 1) == default else ""
+        print(f"  [{i}] {label}{marker}")
+    while True:
+        raw = input(f"Choice [1-{len(options)}] (Enter={default + 1}): ").strip()
+        if not raw:
+            return options[default][0]
+        if raw.isdigit():
+            idx = int(raw) - 1
+            if 0 <= idx < len(options):
+                return options[idx][0]
+        print(f"Please enter a number between 1 and {len(options)}.")
+
+
+def ask_yes_no(prompt: str, default: bool = True) -> bool:
+    hint = "Y/n" if default else "y/N"
+    raw = input(f"{prompt} [{hint}]: ").strip().lower()
+    if not raw:
+        return default
+    return raw.startswith("y")
+
+
+def pick_mode_interactive(out: Output) -> tuple[str, Optional[float]]:
+    pref = out.preferred_mode
+    pref_label = f"auto — preferred ({pref.name} @ {pref.best_rate:.0f}Hz)" if (pref and pref.best_rate) else "auto — preferred"
+    options: list[tuple[str, str]] = [("auto", pref_label)]
+    seen = set()
+    for m in out.modes[:8]:
+        if m.name in seen:
+            continue
+        seen.add(m.name)
+        rate_str = f" @ {m.best_rate:.0f}Hz" if m.best_rate else ""
+        options.append((m.name, f"{m.name}{rate_str}"))
+    chosen = ask_choice(f"Resolution for {out.label}:", options, default=0)
+    return chosen, None
+
+
+def cmd_wizard(args: argparse.Namespace) -> int:
+    outputs = get_outputs()
+    connected = [o for o in outputs if o.connected]
+    internal = next((o for o in connected if o.is_internal), None)
+    externals = [o for o in connected if not o.is_internal]
+
+    print("=== Interactive Display Setup (mon) ===\n")
+    cmd_status(args)
+
+    if not connected:
+        print("No connected displays detected.")
+        return 1
+
+    prev_cmd = snapshot_xrandr_cmd(outputs)
+    laptop_cfg: dict = {"enabled": True, "mode": "auto", "rotation": "normal", "primary": True}
+    ext_cfgs: list[dict] = []
+
+    if internal:
+        if externals:
+            keep_laptop = ask_yes_no(f"\nKeep {internal.label} enabled?", default=True)
+            laptop_cfg["enabled"] = keep_laptop
+        else:
+            print(f"\nOnly {internal.label} is connected — configuring laptop screen.")
+            laptop_cfg["enabled"] = True
+
+        if laptop_cfg["enabled"]:
+            mode, rate = pick_mode_interactive(internal)
+            laptop_cfg["mode"] = mode
+            if rate:
+                laptop_cfg["rate"] = rate
+
+    if not externals:
+        print("\nNo external monitors detected right now.")
+    else:
+        for ext in externals:
+            print(f"\n--- Configuring {ext.label} ---")
+            action = ask_choice(
+                f"What do you want to do with {ext.label}?",
+                [("enable", "Enable this monitor"), ("off", "Turn it off")],
+                default=0,
+            )
+            if action == "off":
+                continue
+
+            mode, rate = pick_mode_interactive(ext)
+            rotation = ask_choice(
+                f"Orientation for {ext.label}:",
+                [
+                    ("normal", "Horizontal (normal)"),
+                    ("left", "Vertical — rotated left (90° CCW)"),
+                    ("right", "Vertical — rotated right (90° CW)"),
+                    ("inverted", "Upside-down (180°)"),
+                ],
+                default=0,
+            )
+
+            relation = "right-of"
+            align = "center"
+            if laptop_cfg["enabled"] or ext_cfgs:
+                relation = ask_choice(
+                    f"Position of {ext.label} relative to your laptop / workspace:",
+                    [
+                        ("right-of", "Right of laptop"),
+                        ("left-of", "Left of laptop"),
+                        ("above", "Above laptop"),
+                        ("below", "Below laptop"),
+                        ("same-as", "Mirror (same as laptop)"),
+                    ],
+                    default=0,
+                )
+                if relation in ("right-of", "left-of"):
+                    align = ask_choice(
+                        f"Vertical alignment for {ext.label}:",
+                        [
+                            ("center", "Centered vertically"),
+                            ("top", "Top-aligned"),
+                            ("bottom", "Bottom-aligned"),
+                        ],
+                        default=0,
+                    )
+                elif relation in ("above", "below"):
+                    align = ask_choice(
+                        f"Horizontal alignment for {ext.label}:",
+                        [
+                            ("center", "Centered horizontally"),
+                            ("left", "Left-aligned"),
+                            ("right", "Right-aligned"),
+                        ],
+                        default=0,
+                    )
+
+            ecfg: dict = {
+                "mode": mode,
+                "rotation": rotation,
+                "relation": relation,
+                "align": align,
+                "primary": not laptop_cfg["enabled"] and not ext_cfgs,
+            }
+            if rate:
+                ecfg["rate"] = rate
+            if ext.vendor_name or ext.model_name:
+                ecfg["match"] = {
+                    "vendor": ext.vendor_name or ext.vendor_code,
+                    "model": ext.model_name,
+                }
+            ext_cfgs.append(ecfg)
+
+    # Primary selection if multiple enabled
+    if laptop_cfg["enabled"] and ext_cfgs:
+        prim_options = [("laptop", f"{internal.label} (laptop)" if internal else "Laptop")]
+        for idx, ecfg in enumerate(ext_cfgs):
+            m = ecfg.get("match", {})
+            lbl = " ".join(x for x in (m.get("vendor", ""), m.get("model", "")) if x) or f"External #{idx + 1}"
+            prim_options.append((f"ext-{idx}", lbl))
+        prim = ask_choice("Which display should be primary (i3 tray / default)?", prim_options, default=0)
+        laptop_cfg["primary"] = prim == "laptop"
+        for idx, ecfg in enumerate(ext_cfgs):
+            ecfg["primary"] = prim == f"ext-{idx}"
+
+    profile = {
+        "laptop": laptop_cfg,
+        "externals": ext_cfgs,
+    }
+    xr_args = build_profile_args(outputs, profile)
+
+    print("\nApplying new layout...")
+    if not apply_xrandr(xr_args, dry_run=args.dry_run):
+        return 1
+
+    if not args.dry_run:
+        if not confirm_with_timeout(15):
+            print("Reverting to previous display layout...")
+            if prev_cmd:
+                apply_xrandr(prev_cmd)
+            else:
+                apply_xrandr(build_laptop_only_args(outputs))
+            return 1
+
+    if ask_yes_no("\nSave this as a port-independent profile?", default=True):
+        suggested = ""
+        if ext_cfgs:
+            m = ext_cfgs[0].get("match", {})
+            suggested = (m.get("vendor") or m.get("model") or "").lower().split()[0]
+        prompt = f"Profile name (e.g. dell, samsung){f' [{suggested}]' if suggested else ''}: "
+        pname = input(prompt).strip().lower() or suggested
+        if pname:
+            profiles = load_profiles()
+            profiles[pname] = profile
+            save_profiles(profiles)
+            print(f"Saved profile '{pname}'. Next time just run: mon {pname}")
+
+    return 0
+
+
+def main() -> int:
+    # Support shorthand `mon <profile_name>` (e.g., `mon dell`, `mon samsung`)
+    known_cmds = {"status", "laptop", "setup", "wizard", "apply", "auto", "profiles", "delete", "gui", "-h", "--help"}
+    argv = sys.argv[1:]
+    if argv and argv[0] not in known_cmds and not argv[0].startswith("-"):
+        argv = ["apply", *argv]
+
+    parser = argparse.ArgumentParser(
+        prog="mon",
+        description="Port-independent display manager for X11/i3.",
+        epilog="Shorthand: `mon <profile>` applies a saved profile (e.g. `mon dell`, `mon samsung`). Run `mon` with no args for the interactive wizard.",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_stat = sub.add_parser("status", help="Show connected displays and EDID info")
+    p_stat.set_defaults(func=cmd_status)
+
+    p_lap = sub.add_parser("laptop", help="Laptop screen only (turn off all external displays)")
+    p_lap.add_argument("--dry-run", action="store_true", help="Print xrandr command without running it")
+    p_lap.set_defaults(func=cmd_laptop)
+
+    p_wiz = sub.add_parser("setup", aliases=["wizard"], help="Interactive step-by-step display wizard")
+    p_wiz.add_argument("--dry-run", action="store_true", help="Print xrandr command without running it")
+    p_wiz.set_defaults(func=cmd_wizard)
+
+    p_app = sub.add_parser("apply", help="Apply a saved port-independent profile")
+    p_app.add_argument("profile", help="Profile name (e.g. dell, samsung)")
+    p_app.add_argument("--dry-run", action="store_true", help="Print xrandr command without running it")
+    p_app.set_defaults(func=cmd_apply)
+
+    p_auto = sub.add_parser("auto", help="Auto-detect connected monitor via EDID and apply matching profile")
+    p_auto.add_argument("--dry-run", action="store_true", help="Print xrandr command without running it")
+    p_auto.set_defaults(func=cmd_auto)
+
+    p_list = sub.add_parser("profiles", help="List saved profiles")
+    p_list.set_defaults(func=cmd_profiles)
+
+    p_del = sub.add_parser("delete", help="Delete a saved profile")
+    p_del.add_argument("profile", help="Profile name to delete")
+    p_del.set_defaults(func=cmd_delete)
+
+    p_gui = sub.add_parser("gui", help="Launch the GTK 4 visual display manager (mon-gui)")
+    p_gui.set_defaults(func=lambda _a: os.execv(str(Path(__file__).resolve().parent / "mon-gui"), ["mon-gui"]))
+
+    args = parser.parse_args(argv)
+    if not hasattr(args, "func"):
+        args.dry_run = False
+        return cmd_wizard(args)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        sys.exit(130)

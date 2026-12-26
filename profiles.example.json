@@ -1,0 +1,46 @@
+{
+  "dell": {
+    "description": "Vertical DELL to the right of laptop (port-independent)",
+    "laptop": {
+      "enabled": true,
+      "mode": "auto",
+      "rotation": "normal",
+      "primary": true
+    },
+    "externals": [
+      {
+        "mode": "auto",
+        "rotation": "left",
+        "relation": "right-of",
+        "align": "center",
+        "primary": false,
+        "match": {
+          "vendor": "Dell",
+          "model": ""
+        }
+      }
+    ]
+  },
+  "samsung": {
+    "description": "Horizontal SAMSUNG above laptop (port-independent)",
+    "laptop": {
+      "enabled": true,
+      "mode": "auto",
+      "rotation": "normal",
+      "primary": true
+    },
+    "externals": [
+      {
+        "mode": "auto",
+        "rotation": "normal",
+        "relation": "above",
+        "align": "center",
+        "primary": false,
+        "match": {
+          "vendor": "Samsung",
+          "model": "C24F390"
+        }
+      }
+    ]
+  }
+}
